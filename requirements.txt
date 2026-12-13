@@ -2,11 +2,11 @@
 # 核心 HTTP 请求库（包含 socks5 支持）
 requests[socks]>=2.32.0
 
-# 随机 User-Agent 生成
+# 可选：随机 User-Agent 池（缺失时自动退回内置 UA 表）
 fake-useragent>=2.0.0
 
-# 文件大小人性化显示（MiB、GiB 等）
+# 可选：文件大小人性化显示（缺失时用内置实现）
 humanize>=4.9.0
 
-# 扫描进度条显示
+# 可选：进度条（缺失时静默）
 tqdm>=4.66.0

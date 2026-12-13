@@ -66,18 +66,67 @@ https://www.baidu.com → ['www.baidu.com', 'wwwbaiducom', 'www_baidu_com', 'bai
 
 130 条扩展（已注释掉，可手动切换，包含中文如 '数据库备份'）：tmp_info_dic = ['0','00','000','数据库备份',...]
 
-## 新增特性
+## 新增特性（准确性优先版）
 
-断点续扫（--resume）：每完成一个站点即写入状态文件（结果文件名 + .state），中断后重新执行可跳过已完成站点；结果文件在启动时自动加载去重，重复命中不会重复写入。
+命中确认（默认开启，--loose 可关闭）：
+- 归档类后缀必须通过魔数验证：对 HEAD 报告的可疑响应再发一次 `Range: bytes=0-1023`，实读前 1KB 判 `PK/gzip(1f8b08)/BZh/xz/7z/Rar/SQLite/ustar`，HEAD 只做预筛，不直接采信。
+- 文本类后缀（.sql/.bak.sql/.dump/.dump.sql/.sql.bak）必须命中 SQL/dump 特征（`CREATE TABLE`/`INSERT INTO`/`-- MySQL dump`/`/*!40101`/`/*M!` 等），纯文本页面不会被当成备份。
+- 无魔数后缀（.bak/.backup/.dmp）：含 NUL 字节按二进制判，纯文本则要求 SQL 特征，否则丢弃。
+- 响应带 `Content-Encoding` 时先解压再判魔数，规避“gzip 挑战页伪装 .gz”的误报。
+- 统一过滤 WAF/错误页特征（含中文“拒绝访问/非法请求/页面不存在”、Cloudflare/Incapsula 等）。
+- 指纹除状态/类型/长度/前 64 字节外，兼容 ETag、Last-Modified，软 404 长度随机变化的站点也能识别。
+- 文件大小优先取 `Content-Range` 总长，Range 响应不会被误记成 64B。
 
-HEAD 预检优化（--no-head）：默认先 HEAD 再 GET 判定；探测到站点不支持 HEAD 时自动切换为纯 GET 模式，也可通过 --no-head 全程纯 GET。
+软 404 / catch-all 识别：
+- 用 3 个不同后缀（.txt/.zip/.sql）的随机名探测不存在页，任一同指纹即判定 catch-all。
+- 低置信命中（无魔数可验）额外做一次“同后缀负样本”比对（每个后缀仅探一次，有缓存），站点若对任意 `<name>.<后缀>` 返回同样内容直接丢弃。
 
-魔数兜底检测：部分服务器把 .zip/.tar.gz/.db 等以 text/plain 返回，现通过读取前 64 字节魔数（PK/gzip/SQLite 等）兜底判定，无魔数规则的后缀判定不变。
+稳定性：
+- Content-Length / Content-Range 解析全容错（脏头、`123, 123`、缺省），读样本异常退化为空样本不再抛栈。
+- 站点中止前先 drain 在途请求，避免 `session.close()` 与工作线程竞态。
+- 无 scheme 目标自动 http/https 双向探测，http 跳 https 自动跟随升级。
+- 连接层仅对 connect 做 1 次重试（不放大 read 超时）；`trust_env=False` 避免系统代理干扰 `--proxy`。
+- Ctrl+C 优雅退出，已命中结果即时落盘。
 
-候选优先级：域名变体最优先，其次高频前缀（www/web/backup/bak/db/data/sql/database/dump/admin/wwwroot/root/test/index/home），命中结果更早暴露。
+速度：
+- UA 池与 header 模板启动期一次构造，去掉 fake-useragent 的逐请求开销。
+- 每个候选只做一次后缀判定；命中确认只多 1 次 Range GET（命中稀疏，几乎不增加总请求量）。
+- `--site-workers` 支持多站点并行（默认 1）。
+- 本地模拟站点（2320 候选、20 线程、12 种陷阱场景）实测：原版 3.8~8.8s，新版 1.1~1.5s，全部场景均快于原版。
+- 读样本后按 Content-Length 少量 drain，保住 keep-alive 连接复用；大文件不 drain 直接断开。
+- 结果文件句柄常驻，命中密集时不再反复 open/close；`--jsonl` 直接产出结构化结果。
 
---delay 限速：每个候选请求前可设置延迟秒数，控制扫描强度。
+其他原有特性：断点续扫（--resume）、HEAD 预检（--no-head）、候选优先级排序、--delay 限速、魔数兜底。
 
+## 回归测试（tests/）
+
+`tests/fake_sites.py` 内置 12 种目标行为，覆盖真命中与各类型误报陷阱：
+
+```
+clean          真实备份（7 个）+ 统一 404
+catchall_bin   任意路径 200 + 固定 1KB 二进制
+catchall_dynbin任意路径 200 + 随机长度二进制
+catchall_text  任意路径 200 + 中文 WAF 页
+gzip_waf       octet-stream + gzip 压缩的挑战页
+spa            任意路径 200 + SPA 外壳（软 404）
+tiny_head      HEAD 200/2B，GET 404
+head_liar      HEAD 谎报 1MB，GET 404
+mislabel_zip   zip 实体被错标成 text/html
+soft404_text   任意路径 200 中文提示，长度随路径变化
+sql_mariadb    /*M! 开头的 MariaDB dump（真命中）
+chunked_zip    chunked 传输的真 zip（真命中）
+```
+
+一键对照（原版 vs 新版，需先 `git show HEAD:ihoneyBakFileScan_Modify.py > tests/original.py`）：
+
+```bash
+python -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+./.venv/bin/python tests/run_matrix.py            # 全部场景
+./.venv/bin/python tests/run_matrix.py clean      # 单个场景
+```
+
+> 注意：本地压测服务端必须关闭 Nagle（夹具已设 `disable_nagle_algorithm = True`），
+> 否则 HTTP/1.1 下 body 的第二段写会等 ~40ms delayed ACK，看起来像客户端慢。
 
 # 2. 使用方式
 
@@ -95,6 +144,11 @@ HEAD 预检优化（--no-head）：默认先 HEAD 再 GET 判定；探测到站�
   --no-head             跳过 HEAD 预检，候选全部使用 GET 请求（更快，流量更大）
   --delay               每个候选请求前的延迟秒数（默认 0）
   --resume              断点续扫：跳过状态文件中已完成的站点
+  --site-workers        同时扫描的站点数（默认 1）
+  --loose               放宽判定（命中更多，误报更多）
+  --reject-log FILE     把每条被丢弃的候选与原因写入文件（排障/调参用）
+  --jsonl FILE          命中同时写 JSON Lines（url/size/verify/content_type）
+  --no-retry            关闭连接层 1 次重试
 
 # 批量扫描
 python3 ihoneyBakFileScan_Modify.py -t 150 -f targets.txt -o leaks.txt
@@ -114,6 +168,8 @@ python3 ihoneyBakFileScan_Modify.py -t 150 -f targets.txt -o result.txt --resume
 
 
 # 3. 更新历史
+
+2026（准确性优先版）：命中强制魔数/特征验证、三后缀软 404 指纹、同后缀负样本、Content-Encoding 解压复检、多站点并行、UA 池化提速
 
 2026：新增断点续扫（--resume）、--no-head 纯 GET 模式、--delay 限速、魔数兜底检测、候选优先级排序
 
