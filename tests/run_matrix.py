@@ -29,6 +29,9 @@ EXPECTED = {
 
 
 ORIG = ROOT / 'tests' / 'original.py'
+# 优化前的上游基线（aff0c87 = "Guard against tiny HEAD/GET responses..."），
+# 写死以免每次提交后基线被悄悄挪到“上一版自己”。
+BASELINE_REV = os.environ.get('BASELINE_REV', 'aff0c87')
 
 
 def ensure_original():
@@ -40,18 +43,14 @@ def ensure_original():
         ORIG.write_text(Path(env).read_text(encoding='utf-8'), encoding='utf-8')
         return
 
-    target = ROOT / 'ihoneyBakFileScan_Modify.py'
-    current = target.read_bytes()
-    revs = subprocess.run(['git', '-C', str(ROOT), 'log', '--format=%H', '-n', '8',
-                           '--', 'ihoneyBakFileScan_Modify.py'],
-                          capture_output=True, text=True).stdout.split()
-    for rev in revs:
-        blob = subprocess.run(['git', '-C', str(ROOT), 'show', f'{rev}:ihoneyBakFileScan_Modify.py'],
-                              capture_output=True)
-        if blob.returncode == 0 and blob.stdout != current:
-            ORIG.write_bytes(blob.stdout)
-            return
-    raise SystemExit('cannot locate a pre-change baseline; set ORIGINAL_SCANNER=/path/to/old.py')
+    blob = subprocess.run(['git', '-C', str(ROOT), 'show',
+                           f'{BASELINE_REV}:ihoneyBakFileScan_Modify.py'],
+                          capture_output=True)
+    if blob.returncode == 0:
+        ORIG.write_bytes(blob.stdout)
+        return
+    raise SystemExit(f'cannot fetch baseline {BASELINE_REV}; '
+                     'set BASELINE_REV=<commit> or ORIGINAL_SCANNER=/path/to/old.py')
 
 
 def free_port():
